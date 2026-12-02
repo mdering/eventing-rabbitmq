@@ -154,6 +154,8 @@ type failedPublishChannel struct {
 	published   bool
 	destination string
 	status      interface{}
+	headers     amqp.Table
+	body        []byte
 }
 
 func (c *failedPublishChannel) PublishWithDeferredConfirm(_ string, _ string, _, _ bool, p amqp.Publishing) (*amqp.DeferredConfirmation, error) {
@@ -163,6 +165,7 @@ func (c *failedPublishChannel) PublishWithDeferredConfirm(_ string, _ string, _,
 	c.published = true
 	c.destination, _ = p.Headers["knativeerrordest"].(string)
 	c.status = p.Headers["knativeerrorcode"]
+	c.headers, c.body = p.Headers, p.Body
 	return nil, errors.New("broker unavailable")
 }
 func TestFailedDeadLetterPublicationRequeuesOriginal(t *testing.T) {

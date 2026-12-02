@@ -18,6 +18,7 @@ package dispatcher
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
@@ -239,13 +240,13 @@ func (d *Dispatcher) dispatch(ctx context.Context, msg amqp.Delivery, ceClient c
 	statusCode, isSuccess := getStatus(ctx, result)
 
 	if !isSuccess {
-		return forwardFailure(ctx, msg, channel, dlqExchange, event, d.SubscriberURL, statusCode)
+		return forwardFailure(ctx, msg, channel, dlqExchange, event, d.SubscriberURL, statusCode, failureData(response, result))
 	} else if response != nil {
 		ctx = cloudevents.ContextWithTarget(ctx, d.BrokerIngressURL)
 		result = ceClient.Send(ctx, *response)
 		statusCode, isSuccess = getStatus(ctx, result)
 		if !isSuccess {
-			return forwardFailure(ctx, msg, channel, dlqExchange, event, d.BrokerIngressURL, statusCode)
+			return forwardFailure(ctx, msg, channel, dlqExchange, event, d.BrokerIngressURL, statusCode, failureData(nil, result))
 		}
 	}
 
@@ -257,9 +258,10 @@ func (d *Dispatcher) dispatch(ctx context.Context, msg amqp.Delivery, ceClient c
 
 // forwardFailure confirms the dead-letter publication before acknowledging the
 // original delivery. A failed publication leaves the original available to retry.
-func forwardFailure(ctx context.Context, msg amqp.Delivery, channel rabbit.RabbitMQChannelInterface, exchange string, event *cloudevents.Event, destination string, status int) error {
+func forwardFailure(ctx context.Context, msg amqp.Delivery, channel rabbit.RabbitMQChannelInterface, exchange string, event *cloudevents.Event, destination string, status int, detail string) error {
 	event.SetExtension("knativeerrordest", destination)
 	event.SetExtension("knativeerrorcode", status)
+	event.SetExtension("knativeerrordata", detail)
 	if err := sendToRabbitMQ(ctx, channel, exchange, event); err != nil {
 		logging.FromContext(ctx).Warnw("failed to publish dead-letter event", "event_id", event.ID(), "destination", destination, "error", err)
 		return requeueDelivery(ctx, msg, err)
@@ -268,6 +270,27 @@ func forwardFailure(ctx context.Context, msg amqp.Delivery, channel rabbit.Rabbi
 		return fmt.Errorf("acknowledge forwarded event: %w", err)
 	}
 	return fmt.Errorf("failed to deliver to %q (status %d); dead-letter handling complete", destination, status)
+}
+
+// Retain the final structured error response, not a successful reply that later
+// failed republication. Keep the AMQP/HTTP extension bounded and valid JSON when
+// clipping, so recorders can still display a useful diagnostic.
+func failureData(response *cloudevents.Event, result protocol.Result) string {
+	var data []byte
+	if response != nil {
+		data, _ = json.Marshal(response)
+	}
+	if len(data) == 0 && result != nil {
+		data = []byte(fmt.Sprintf("No structured error response was available; transport result: %s", result.Error()))
+	} else if len(data) == 0 {
+		data = []byte("No structured error response or transport result was available")
+	}
+	if len(data) > 8192 {
+		data, _ = json.Marshal(map[string]interface{}{
+			"detail": string(data[:1000]), "detail_truncated": true,
+		})
+	}
+	return string(data)
 }
 
 func requeueDelivery(ctx context.Context, msg amqp.Delivery, cause error) error {
